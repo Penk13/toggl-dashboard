@@ -1,11 +1,14 @@
 // Toggl Track dashboard as a Cloudflare Worker (port of toggl_dashboard.py).
 //
 // GET /            last 14 days (cached ~10 min)
-// GET /?days=30    1..90 days (days=1 = today's day view)
-// GET /?day=2026-09-28  day view for one date within the last 90 days
+// GET /?days=30    1..366 days (days=1 = today's day view)
+// GET /?day=2026-09-28  day view for one date within the last 366 days
 // GET /?tag=Name   filter every view to entries with that tag ("(no tag)" = untagged)
 // GET /?refresh=1  bypass cache
 // GET /?sample=1   fake data, no API call
+//
+// Toggl's API only returns the last ~3 months (API_DAYS). A daily cron copies that window
+// into ARCHIVE_KV (no expiry), so older days are read from the archive.
 //
 // Read-only: only GET requests to Toggl. Token = Worker secret TOGGL_API_TOKEN.
 // Protected by Cloudflare Access; the Worker also verifies the Access JWT
@@ -16,7 +19,8 @@ const DEFAULT_COLOR = "#8a8f98";
 const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
 const CACHE_TTL = 600; // seconds, time entries
 const PROJECTS_TTL = 86400; // seconds, project names/colors
-const MAX_DAYS = 90;
+const API_DAYS = 90; // window Toggl's API serves; older days come from the archive
+const MAX_DAYS = 366; // longest range / oldest day the dashboard offers
 const DOW = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const DAY_MS = 86400e3;
@@ -42,11 +46,15 @@ export default {
     }
 
     const days = clampDays(url.searchParams.get("days"));
-    const off = Number(env.TOGGL_UTC_OFFSET ?? "7") * 3600e3;
+    const off = offsetMs(env);
     // "Local" time = UTC ms shifted by offset; read with getUTC*().
     const todayLocal = Math.floor((Date.now() + off) / DAY_MS) * DAY_MS;
     const startLocal = todayLocal - (days - 1) * DAY_MS;
     const endLocal = todayLocal + DAY_MS;
+    const apiStartLocal = todayLocal - (API_DAYS - 1) * DAY_MS;
+    const day = url.searchParams.has("day") ? parseDay(url.searchParams.get("day"), todayLocal) : days === 1 ? todayLocal : null;
+    // Oldest day this view needs (day view also compares with the 7 days before it).
+    const needLocal = day !== null ? day - 7 * DAY_MS : startLocal;
 
     let data;
     try {
@@ -54,9 +62,13 @@ export default {
         data = { ...sampleData(todayLocal - (MAX_DAYS - 1) * DAY_MS - off, endLocal - off), fetchedAt: Date.now(), cached: false };
       } else {
         if (!env.TOGGL_API_TOKEN) throw new HttpError(500, "TOGGL_API_TOKEN secret not set.");
-        // Always MAX_DAYS; every range is sliced from the same cached fetch.
-        data = await getData(env, ctx, todayLocal - (MAX_DAYS - 1) * DAY_MS - off, endLocal - off,
+        // Always API_DAYS; every range is sliced from the same cached fetch.
+        data = await getData(env, ctx, apiStartLocal - off, endLocal - off,
           url.searchParams.get("refresh") === "1");
+        // Archive is never fatal: without it, old days just show as empty.
+        const arch = await loadArchive(env, needLocal < apiStartLocal ? needLocal : null, apiStartLocal, off)
+          .catch((e) => ({ entries: [], projects: {}, meta: null, error: e.message }));
+        data = mergeArchive(data, arch);
       }
     } catch (e) {
       const status = e instanceof HttpError ? e.status : 502;
@@ -69,14 +81,22 @@ export default {
     const tag = (url.searchParams.get("tag") || "").slice(0, 200) || null;
     const allF = tag ? all.filter((r) => (tag === NO_TAG ? !r.tags.length : r.tags.includes(tag))) : all;
     const f = { tag, tags: [] };
-    const day = url.searchParams.has("day") ? parseDay(url.searchParams.get("day"), todayLocal) : days === 1 ? todayLocal : null;
     const inView = day !== null ? (r) => r.start >= day && r.start < day + DAY_MS : (r) => r.start >= startLocal;
     f.tags = groupTags(all.filter(inView)).map((t) => t.label);
     const rows = allF.filter(inView);
     return page(day !== null ? renderDay(rows, allF, day, todayLocal, off, data, quota, f)
       : render(rows, startLocal, days, off, data, quota, f));
   },
+
+  // Cron (wrangler.toml [triggers]): copy the API window into the archive.
+  // Throws on failure so the run shows as failed in the Cloudflare dashboard.
+  async scheduled(event, env, ctx) {
+    const r = await syncArchive(env, ctx);
+    console.log("archive sync:", JSON.stringify(r));
+  },
 };
+
+const offsetMs = (env) => Number(env.TOGGL_UTC_OFFSET ?? "7") * 3600e3;
 
 // ---------- data ----------
 
@@ -149,10 +169,7 @@ async function getData(env, ctx, startUtc, endUtc, refresh) {
   const token = env.TOGGL_API_TOKEN;
   if (!lastQuota) lastQuota = await loadStored(env, QUOTA_KEY, 0);
   const e = await cached(env, ctx, "https://toggl-cache.internal/v3/entries", CACHE_TTL, refresh,
-    () => apiGet("/me/time_entries", token, {
-      start_date: new Date(startUtc).toISOString(),
-      end_date: new Date(endUtc).toISOString(),
-    }).then((x) => x || []));
+    () => fetchEntries(token, startUtc, endUtc));
   const pKey = "https://toggl-cache.internal/v3/projects";
   const loadP = () => apiGet("/me/projects", token).then(projectMap);
   // Projects are cosmetic (names/colors): never fail the page over them.
@@ -161,6 +178,120 @@ async function getData(env, ctx, startUtc, endUtc, refresh) {
     p = await cached(env, ctx, pKey, PROJECTS_TTL, true, loadP).catch(() => p);
   }
   return { entries: e.value, projects: p.value, fetchedAt: e.fetchedAt, cached: e.cached, stale: e.stale };
+}
+
+// ---------- archive ----------
+// ARCHIVE_KV (no expiry): one key per local month with that month's finished entries,
+// plus every project name/color ever seen (so deleted projects keep their labels).
+// Inside the API window the archive mirrors Toggl (edits/deletes applied on each sync);
+// older months are frozen. Entries are trimmed to the fields the dashboard uses.
+const ARCHIVE_MONTH = "archive:entries:"; // + "2026-08"
+const ARCHIVE_PROJECTS = "archive:projects";
+const ARCHIVE_META = "archive:meta"; // { lastSync, windowStart, entries }
+
+const monthKey = (localMs) => { const d = new Date(localMs); return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}`; };
+
+// Month keys from local ms a to b, inclusive.
+function monthsBetween(a, b) {
+  const idx = (ms) => { const d = new Date(ms); return d.getUTCFullYear() * 12 + d.getUTCMonth(); };
+  const out = [];
+  for (let i = idx(a); i <= idx(b); i++) out.push(`${Math.floor(i / 12)}-${pad((i % 12) + 1)}`);
+  return out;
+}
+
+const trimEntry = (e) => ({ id: e.id, start: e.start, duration: e.duration, project_id: e.project_id ?? null,
+  description: e.description || "", tags: Array.isArray(e.tags) ? e.tags : [] });
+const byStart = (a, b) => Date.parse(a.start) - Date.parse(b.start) || (a.id ?? 0) - (b.id ?? 0);
+
+// Fetch the API window fresh and write it into the archive. Only changed keys are written.
+async function syncArchive(env, ctx) {
+  const kv = env.ARCHIVE_KV;
+  if (!kv) throw new Error("ARCHIVE_KV not bound.");
+  if (!env.TOGGL_API_TOKEN) throw new Error("TOGGL_API_TOKEN secret not set.");
+  const off = offsetMs(env);
+  const todayLocal = Math.floor((Date.now() + off) / DAY_MS) * DAY_MS;
+  const winStartLocal = todayLocal - (API_DAYS - 1) * DAY_MS;
+  const winStart = winStartLocal - off; // UTC ms
+  // Same window/cache key as the page, so this also refreshes the page cache.
+  const data = await getData(env, ctx, winStart, todayLocal + DAY_MS - off, true);
+  if (data.cached) throw new Error(`Toggl refused refresh (${data.stale}); archive unchanged.`);
+
+  const done = data.entries.filter((e) => e.duration >= 0).map(trimEntry); // skip the running entry
+  const months = monthsBetween(winStartLocal, todayLocal);
+  const fresh = new Map(months.map((k) => [k, []]));
+  for (const e of done) fresh.get(monthKey(Date.parse(e.start) + off))?.push(e);
+  const old = await Promise.all(months.map((k) => kv.get(ARCHIVE_MONTH + k, "json")));
+  // Guard: an empty API answer must not wipe a populated archive window.
+  if (!done.length && old.some((l) => l?.some((e) => Date.parse(e.start) >= winStart))) {
+    throw new Error("Toggl returned no entries but the archive has some in the API window; not wiping.");
+  }
+
+  let writes = 0;
+  for (const [i, k] of months.entries()) {
+    const prev = old[i] || [];
+    // Before the window: keep archived (API can't see them). Inside: Toggl's current version.
+    const next = [...prev.filter((e) => Date.parse(e.start) < winStart), ...fresh.get(k)].sort(byStart);
+    if (JSON.stringify(next) === JSON.stringify(prev)) continue;
+    await kv.put(ARCHIVE_MONTH + k, JSON.stringify(next));
+    writes++;
+  }
+  const oldP = (await kv.get(ARCHIVE_PROJECTS, "json")) || {};
+  const nextP = { ...oldP, ...data.projects };
+  if (JSON.stringify(nextP) !== JSON.stringify(oldP)) { await kv.put(ARCHIVE_PROJECTS, JSON.stringify(nextP)); writes++; }
+  await kv.put(ARCHIVE_META, JSON.stringify({ lastSync: Date.now(), windowStart: winStart, entries: done.length }));
+  return { months, entries: done.length, writes: writes + 1 };
+}
+
+// Per-isolate memo for archive reads (old months rarely change).
+const archiveMem = new Map();
+async function archiveGet(env, key) {
+  const m = archiveMem.get(key);
+  if (m && Date.now() - m.at < CACHE_TTL * 1000) return m.value;
+  const value = await env.ARCHIVE_KV.get(key, "json");
+  archiveMem.set(key, { at: Date.now(), value });
+  return value;
+}
+
+// Sync status always; entries with fromLocal <= start < toLocal only when fromLocal is given.
+async function loadArchive(env, fromLocal, toLocal, off) {
+  if (!env.ARCHIVE_KV) return { entries: [], projects: {}, meta: null, unbound: true };
+  const months = fromLocal === null ? [] : monthsBetween(fromLocal, toLocal);
+  const [meta, projects, ...lists] = await Promise.all([archiveGet(env, ARCHIVE_META),
+    months.length ? archiveGet(env, ARCHIVE_PROJECTS) : null, ...months.map((k) => archiveGet(env, ARCHIVE_MONTH + k))]);
+  const entries = lists.flatMap((l) => l || []).filter((e) => {
+    const t = Date.parse(e.start) + off;
+    return t >= fromLocal && t < toLocal;
+  });
+  return { entries, projects: projects || {}, meta };
+}
+
+// Archive + live: live wins on duplicate ids (a stale live cache can overlap the archive).
+function mergeArchive(data, arch) {
+  const live = new Set(data.entries.map((e) => e.id));
+  return { ...data, entries: [...arch.entries.filter((e) => !live.has(e.id)), ...data.entries],
+    projects: { ...arch.projects, ...data.projects }, archive: arch };
+}
+
+// /me/time_entries returns at most ENTRY_CAP entries per call (newest first; seen live:
+// exactly 1000 for a ~1030-entry window). Fetch in FETCH_PARTS slices (~12 entries/day ->
+// ~550 per 45 days); a slice that still hits the cap is halved again. Deduped by id.
+const ENTRY_CAP = 1000;
+const FETCH_PARTS = 2;
+async function fetchEntries(token, startUtc, endUtc) {
+  const slice = async (a, b, depth) => {
+    const x = (await apiGet("/me/time_entries", token, {
+      // +1s overlap so an entry starting exactly on a slice boundary isn't missed (dedup below).
+      start_date: new Date(a).toISOString(), end_date: new Date(b + 1000).toISOString() })) || [];
+    if (x.length < ENTRY_CAP) return x;
+    if (b - a <= DAY_MS || depth >= 6) throw new HttpError(502, `Toggl returned ${x.length}+ entries for one slice; data would be incomplete.`);
+    const mid = a + Math.floor((b - a) / 2);
+    return [...await slice(a, mid, depth + 1), ...await slice(mid, b, depth + 1)];
+  };
+  const step = Math.ceil((endUtc - startUtc) / FETCH_PARTS);
+  const parts = [];
+  for (let a = startUtc; a < endUtc; a += step) parts.push(await slice(a, Math.min(a + step, endUtc), 0));
+  const seen = new Set();
+  return parts.flat().filter((e) => !seen.has(e.id) && seen.add(e.id));
 }
 
 // Toggl API quota, from response headers of the last real Toggl call
@@ -422,12 +553,24 @@ function groupProjects(rows) {
   return [...byProject.values()].sort((a, b) => b.hours - a.hours);
 }
 
+// " · archive synced 21 Nov 03:00"; warns when missing, failing or > 2 days old. Empty for sample data.
+function archiveStatus(a, off) {
+  if (!a) return "";
+  const warn = (msg) => ` · <span class="warn">archive: ${esc(msg)}</span>`;
+  if (a.unbound) return warn("ARCHIVE_KV not bound, days older than 90 are empty");
+  if (a.error) return warn(`read failed (${a.error})`);
+  if (!a.meta) return warn("not synced yet, days older than 90 are empty");
+  const t = a.meta.lastSync + off, s = `archive synced ${fmtDate(t)} ${fmtTime(t)}`;
+  return Date.now() - a.meta.lastSync > 2 * DAY_MS ? warn(`last synced ${fmtDate(t)} ${fmtTime(t)}`) : ` · ${s}`;
+}
+
 // days = active range tab (0 = none); self = query string of this view, for refresh.
 function headerHtml(days, self, off, data, quota, f) {
   const fetched = data.fetchedAt + off;
   const status = `data ${data.cached ? "cached" : "fetched"} ${fmtDate(fetched)} ${fmtTime(fetched)}` +
-    (data.stale ? ` <span class="warn">· old data, Toggl refused refresh: ${esc(data.stale)}</span>` : "");
-  const rangeLinks = [[1, "Today"], [7, "7d"], [14, "14d"], [30, "30d"], [90, "90d"]].map(([n, label]) =>
+    (data.stale ? ` <span class="warn">· old data, Toggl refused refresh: ${esc(data.stale)}</span>` : "") +
+    archiveStatus(data.archive, off);
+  const rangeLinks = [[1, "Today"], [7, "7d"], [14, "14d"], [30, "30d"], [90, "90d"], [180, "180d"], [365, "365d"]].map(([n, label]) =>
     n === days ? `<b>${label}</b>` : `<a href="?${tq(`days=${n}`, f)}">${label}</a>`).join(" · ");
   const names = f.tag && !f.tags.includes(f.tag) ? [...f.tags, f.tag] : f.tags;
   const tagLinks = [f.tag ? `<a href="?${self}">All</a>` : "<b>All</b>", ...names.map((t) =>

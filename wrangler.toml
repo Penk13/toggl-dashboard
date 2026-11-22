@@ -16,3 +16,13 @@ ALLOWED_EMAIL = "natanaelsteven109@gmail.com"                       # optional e
 [[kv_namespaces]]
 binding = "CACHE_KV"
 id = "342dbf79b14944e18dff7103a0b77e04"
+
+# Permanent archive of time entries (Toggl API only serves ~3 months). No expiry.
+# Create once: npx wrangler kv namespace create ARCHIVE_KV  -> paste the id below.
+[[kv_namespaces]]
+binding = "ARCHIVE_KV"
+id = "7f557d99e471444ab4e393ef41922d14"
+
+# Daily archive sync, 20:00 UTC = 03:00 Asia/Jakarta (1 Toggl entries call + maybe 1 projects call).
+[triggers]
+crons = ["0 20 * * *"]
