@@ -615,8 +615,8 @@ function render(rows, startLocal, days, off, data, quota, f) {
       `<span class="seg" style="height:${(m.get(p.label) / h * 100).toFixed(2)}%;background:${p.color}" ` +
       `title="${fmtShort(d)} · ${esc(p.label)}: ${fmtH(m.get(p.label))}"></span>`).join("");
     return `<a class="col" href="?${tq(dayQuery(d, end), f)}" title="${fmtShort(d)}: ${fmtH(h)} · click for day view">` +
-      `<span class="colval">${h ? h.toFixed(1) : "&nbsp;"}</span>` +
-      `<span class="bar" style="height:${(h / dayMax * 100).toFixed(1)}%">${segs}</span>` +
+      `<span class="plot"><span class="colval">${h ? h.toFixed(1) : "&nbsp;"}</span>` +
+      `<span class="bar" style="height:${(h / dayMax * 100).toFixed(1)}%">${segs}</span></span>` +
       `<span class="collbl">${pad(new Date(d).getUTCDate())}<br>${fmtDow(d)}</span></a>`;
   }).join("");
 
@@ -753,7 +753,9 @@ a { color:var(--accent); }
 .dayscroll { overflow-x:auto; direction:rtl; padding-bottom:4px; }
 .days { direction:ltr; display:flex; align-items:flex-end; gap:4px; height:200px; min-width:100%; width:max-content; }
 .col { flex:1 0 30px; height:100%; display:flex; flex-direction:column; justify-content:flex-end; align-items:center; }
-.bar { width:100%; max-width:36px; border-radius:4px 4px 0 0; min-height:1px; overflow:hidden;
+/* plot = space left after labels; padding-top reserves room for colval above a 100% bar. */
+.plot { flex:1; min-height:0; width:100%; padding-top:16px; display:flex; flex-direction:column; justify-content:flex-end; align-items:center; }
+.bar { flex:none; width:100%; max-width:36px; border-radius:4px 4px 0 0; min-height:1px; overflow:hidden;
   display:flex; flex-direction:column-reverse; }
 .seg { display:block; width:100%; flex:none; transition:opacity .12s, filter .12s; }
 .bar:hover .seg { opacity:.45; }
