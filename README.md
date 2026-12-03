@@ -7,7 +7,9 @@ Personal Toggl Track dashboard running as a Cloudflare Worker behind Cloudflare 
 ## Features
 - Range views (`?days=7|14|30|90|180|365`, max 366) and day view (`?day=YYYY-MM-DD`)
 - Time by tag → project → task, list or donut chart
-- Tag filter (`?tag=Name`), hours-per-day chart
+- Tag filter (`?tag=Name`)
+- Hours chart: one bar row per tag (per project when filtered), shared scale, per day/week/month
+  by range, with total and change vs the previous period; hover highlights a column across rows
 - Cached Toggl data (10 min fresh, `?refresh=1` to force); `?sample=1` for fake data
 - Archive: Toggl's API only serves the last ~3 months, so a daily cron (03:00 Jakarta)
   copies that window into the `ARCHIVE_KV` namespace (one key per month, no expiry).

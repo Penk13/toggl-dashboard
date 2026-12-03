@@ -588,90 +588,102 @@ function headerHtml(days, self, off, data, quota, f) {
 ${names.length ? `<nav class="muted tagnav">Tag: ${tagLinks}</nav>` : ""}</header>`;
 }
 
-// Hours per tag (per project when filtered to one tag) vs the same-length period before.
-// Multi-tag entries split evenly, same as the breakdown, so rows add up to the totals.
-function compareCard(rows, prev, days, total, f) {
-  const by = (rs) => {
-    const m = new Map();
-    for (const p of f.tag ? rs.map((r) => ({ ...r, tag: r.project })) : splitTags(rs)) add(m, p.tag, p.hours);
-    return m;
-  };
-  const cur = by(rows), old = by(prev.rows);
-  const colors = new Map((f.tag ? groupProjects : groupTags)([...rows, ...prev.rows]).map((x) => [x.label, x.color]));
-  const items = [...new Set([...cur.keys(), ...old.keys()])]
-    .map((label) => ({ label, hours: cur.get(label) || 0, prev: old.get(label) || 0, color: colors.get(label) }))
-    .sort((a, b) => b.hours - a.hours || b.prev - a.prev);
-  const prevTotal = [...old.values()].reduce((a, b) => a + b, 0);
-  const delta = (now, before) => {
-    const d = now - before;
-    if (Math.abs(d) < 1 / 60) return `<span class="pct">±0h 00m</span>`;
-    return `<span class="pct ${d > 0 ? "up" : "down"}" title="was ${fmtH(before)}">${d > 0 ? "▲" : "▼"} ${fmtH(Math.abs(d))}</span>`;
-  };
-  const prevEnd = prev.start + (days - 1) * DAY_MS;
-  // Data that starts inside the previous period makes it look smaller than it was.
-  const partial = prev.dataFrom !== null && prev.dataFrom >= prev.start + DAY_MS
-    ? `<p class="warn hint" style="margin:0 0 8px">Data only goes back to ${fmtDate(prev.dataFrom)}, so the previous period is incomplete.</p>` : "";
-  const top = Math.max(...items.map((x) => x.hours), 0.01);
-  const list = items.length
-    ? items.map((x) => hrow(x, top, delta(x.hours, x.prev))).join("") +
-      `<span class="hrow cmptot"><span class="lbl">Total</span><span></span><span class="val">${fmtH(total)}</span>${delta(total, prevTotal)}</span>`
-    : '<p class="muted">No data.</p>';
-  return `<div class="card cmp"><h2>Vs previous ${days}d <span class="muted hint">${fmtRange(prev.start, prevEnd)}</span></h2>${partial}${list}</div>`;
+// Change vs the previous period: "▲ 1h 20m" / "▼ …" / "±0h 00m".
+function deltaHtml(now, before) {
+  const d = now - before;
+  if (Math.abs(d) < 1 / 60) return `<span class="pct">±0h 00m</span>`;
+  return `<span class="pct ${d > 0 ? "up" : "down"}" title="was ${fmtH(before)}">${d > 0 ? "▲" : "▼"} ${fmtH(Math.abs(d))}</span>`;
 }
 
-function render(rows, startLocal, days, off, data, quota, f, prev) {
-  const byDay = new Map();
-  // Chart stacks by tag; when filtered to one tag, by project.
-  for (const p of f.tag ? rows.map((r) => ({ ...r, tag: r.project })) : splitTags(rows)) {
-    const d = dayKey(p.start);
-    if (!byDay.has(d)) byDay.set(d, new Map());
-    add(byDay.get(d), p.tag, p.hours);
-  }
-  const projects = groupProjects(rows);
-  const total = projects.reduce((a, p) => a + p.hours, 0);
-  const sum = (m) => [...m.values()].reduce((a, b) => a + b, 0);
-  const activeDays = [...byDay.values()].filter((m) => sum(m) > 0).length;
-  const stack = f.tag ? projects : groupTags(rows);
+const TREND_ROWS = 8; // series beyond this fold into one "other" row
+const OTHER_KEY = "\u0000other"; // can't collide with a real tag/project name
+
+// One bar row per tag (per project when filtered to one tag), all on one shared scale,
+// with the period total and change vs the same-length period before on the right.
+// Multi-tag entries split evenly, same as the breakdown, so rows add up to the total.
+// Columns: per day up to 29d, per week (Mon start) for 30–179d, per month for 180d+;
+// edge buckets are clipped to the range and their title shows the real span.
+// Hovering a column highlights it across rows (CSS :has, see TREND_HL).
+function trendCard(rows, prev, startLocal, days, total, f) {
+  const keyed = (rs) => (f.tag ? rs.map((r) => ({ ...r, tag: r.project })) : splitTags(rs));
+  const cur = keyed(rows), old = keyed(prev.rows);
+  const curT = new Map(), oldT = new Map();
+  for (const p of cur) add(curT, p.tag, p.hours);
+  for (const p of old) add(oldT, p.tag, p.hours);
+  const colors = new Map((f.tag ? groupProjects : groupTags)([...rows, ...prev.rows]).map((x) => [x.label, x.color]));
+  const order = [...new Set([...curT.keys(), ...oldT.keys()])]
+    .sort((a, b) => (curT.get(b) || 0) - (curT.get(a) || 0) || (oldT.get(b) || 0) - (oldT.get(a) || 0));
+  const keep = new Set(order.length > TREND_ROWS ? order.slice(0, TREND_ROWS - 1) : order);
+  const fold = (k) => (keep.has(k) ? k : OTHER_KEY);
+  const series = [...keep];
+  if (keep.size < order.length) series.push(OTHER_KEY);
 
   const end = startLocal + (days - 1) * DAY_MS; // = today
-  // Columns: per day up to 29d, per week (Mon start) for 30–179d, per month for 180d+.
-  // Edge buckets are clipped to the range; their title shows the real span.
   const unit = days >= 180 ? "month" : days >= 30 ? "week" : "day";
   const bucketOf = (d) => {
     if (unit === "day") return d;
     const x = new Date(d);
     return unit === "week" ? d - ((x.getUTCDay() + 6) % 7) * DAY_MS : Date.UTC(x.getUTCFullYear(), x.getUTCMonth(), 1);
   };
-  const buckets = new Map(); // bucket start -> { first, last, m }
+  const cols = [], idx = new Map(); // bucket start -> column index
   for (let d = startLocal; d <= end; d += DAY_MS) {
     const k = bucketOf(d);
-    if (!buckets.has(k)) buckets.set(k, { first: d, last: d, m: new Map() });
-    const b = buckets.get(k);
-    b.last = d;
-    for (const [lbl, h] of byDay.get(dayKey(d)) || []) add(b.m, lbl, h);
+    if (!idx.has(k)) { idx.set(k, cols.length); cols.push({ first: d, last: d }); }
+    cols[idx.get(k)].last = d;
   }
-  const cols = [...buckets.values()];
-  const colMax = Math.max(...cols.map((b) => sum(b.m)), 0.01);
-  // Stacked in list order (largest overall at bottom).
-  const dayCols = cols.map(({ first, last, m }) => {
-    const h = sum(m);
-    const name = unit === "day" ? fmtShort(first) : fmtRange(first, last);
-    const segs = stack.filter((p) => m.get(p.label) > 0).map((p) =>
-      `<span class="seg" style="height:${(m.get(p.label) / h * 100).toFixed(2)}%;background:${p.color}" ` +
-      `title="${name} · ${esc(p.label)}: ${fmtH(m.get(p.label))}"></span>`).join("");
-    const x = new Date(first);
-    const lbl = unit === "day" ? `${pad(x.getUTCDate())}<br>${fmtDow(first)}`
+  const grid = new Map(series.map((s) => [s, new Array(cols.length).fill(0)]));
+  const colTot = new Array(cols.length).fill(0);
+  for (const p of cur) {
+    const i = idx.get(bucketOf(dayKey(p.start) * DAY_MS));
+    if (i === undefined) continue;
+    grid.get(fold(p.tag))[i] += p.hours;
+    colTot[i] += p.hours;
+  }
+  const sumOf = (m, s) => (s === OTHER_KEY
+    ? [...m].filter(([k]) => !keep.has(k)).reduce((a, [, h]) => a + h, 0) : m.get(s) || 0);
+  const top = Math.max(...[...grid.values()].flat(), 0.01);
+
+  const colName = (c) => (unit === "day" ? fmtShort(c.first) : fmtRange(c.first, c.last));
+  // Bar cells link to the day view but skip the tab order; the date label row is the focusable link.
+  const cell = (i, inner, title, focus = false) => unit === "day"
+    ? `<a class="tc" ${focus ? "" : 'tabindex="-1" '}href="?${tq(dayQuery(cols[i].first, end), f)}" title="${title}">${inner}</a>`
+    : `<span class="tc" title="${title}">${inner}</span>`;
+  const rowsHtml = series.map((s) => {
+    const label = s === OTHER_KEY ? `Other (${order.length - keep.size})` : s;
+    const color = s === OTHER_KEY ? DEFAULT_COLOR : colors.get(s) || DEFAULT_COLOR;
+    const bars = grid.get(s).map((h, i) => cell(i,
+      h > 0 ? `<span class="tb" style="height:${Math.max(h / top * 100, 4).toFixed(1)}%;background:${color}"></span>` : "",
+      `${colName(cols[i])} · ${esc(label)}: ${fmtH(h)}`)).join("");
+    return `<div class="trow"><span class="lbl" title="${esc(label)}"><span class="dot" style="background:${color}"></span>${esc(label)}</span>` +
+      `<span class="tcols">${bars}</span><span class="val">${fmtH(sumOf(curT, s))}</span>${deltaHtml(sumOf(curT, s), sumOf(oldT, s))}</div>`;
+  }).join("");
+  const prevTotal = [...oldT.values()].reduce((a, b) => a + b, 0);
+  const totRow = `<div class="trow ttot"><span class="lbl">Total</span><span class="tcols">` +
+    colTot.map((h, i) => cell(i, h ? h.toFixed(h >= 100 ? 0 : 1) : "", `${colName(cols[i])}: ${fmtH(h)}`)).join("") +
+    `</span><span class="val">${fmtH(total)}</span>${deltaHtml(total, prevTotal)}</div>`;
+  const lblRow = `<div class="trow tlbl"><span></span><span class="tcols">` + cols.map((c, i) => {
+    const x = new Date(c.first);
+    const t = unit === "day" ? `${pad(x.getUTCDate())}<br>${fmtDow(c.first)}`
       : unit === "week" ? `${pad(x.getUTCDate())}<br>${MON[x.getUTCMonth()]}`
       : `${MON[x.getUTCMonth()]}<br>${String(x.getUTCFullYear()).slice(2)}`;
-    const inner = `<span class="plot"><span class="colval">${h ? h.toFixed(h >= 100 ? 0 : 1) : "&nbsp;"}</span>` +
-      `<span class="bar" style="height:${(h / colMax * 100).toFixed(1)}%">${segs}</span></span>` +
-      `<span class="collbl">${lbl}</span>`;
-    return unit === "day"
-      ? `<a class="col" href="?${tq(dayQuery(first, end), f)}" title="${name}: ${fmtH(h)} · click for day view">${inner}</a>`
-      : `<span class="col" title="${name}: ${fmtH(h)}">${inner}</span>`;
-  }).join("");
-  const chartTitle = unit === "day" ? `Hours per day <span class="muted hint">click a day for details</span>`
-    : `Hours per ${unit} <span class="muted hint">hover a bar for its dates</span>`;
+    return cell(i, t, unit === "day" ? `${colName(c)} · click for day view` : colName(c), true);
+  }).join("") + `</span><span></span><span></span></div>`;
+
+  const prevEnd = prev.start + (days - 1) * DAY_MS;
+  // Data that starts inside the previous period makes it look smaller than it was.
+  const partial = prev.dataFrom !== null && prev.dataFrom >= prev.start + DAY_MS
+    ? `<p class="warn hint" style="margin:0 0 8px">Data only goes back to ${fmtDate(prev.dataFrom)}, so the previous period is incomplete.</p>` : "";
+  const hint = `▲▼ vs previous ${days}d (${fmtRange(prev.start, prevEnd)})${unit === "day" ? " · click a day for details" : ""}`;
+  const body = series.length
+    ? `<div class="tscroll"><div class="trend" style="min-width:${300 + cols.length * 26}px">${rowsHtml}${totRow}${lblRow}</div></div>`
+    : '<p class="muted">No data.</p>';
+  return `<section class="card"><h2>Hours per ${unit} <span class="muted hint">${hint}</span></h2>${partial}${body}</section>`;
+}
+
+function render(rows, startLocal, days, off, data, quota, f, prev) {
+  const total = rows.reduce((a, r) => a + r.hours, 0);
+  const activeDays = new Set(rows.map((r) => dayKey(r.start))).size;
+  const end = startLocal + (days - 1) * DAY_MS; // = today
 
   return `${headerHtml(days, `days=${days}`, off, data, quota, f)}
 <section class="kpis">
@@ -680,11 +692,8 @@ function render(rows, startLocal, days, off, data, quota, f, prev) {
   <div class="card kpi"><span class="muted">Avg per active day</span><b>${fmtH(activeDays ? total / activeDays : 0)}</b></div>
   <div class="card kpi"><span class="muted">Entries</span><b>${rows.length}</b></div>
 </section>
-<section class="card"><h2>${chartTitle}</h2><div class="dayscroll"><div class="days">${dayCols}</div></div></section>
-<section class="two">
-  ${breakdownCard(rows, total, f)}
-  ${compareCard(rows, prev, days, total, f)}
-</section>`;
+${trendCard(rows, prev, startLocal, days, total, f)}
+${breakdownCard(rows, total, f)}`;
 }
 
 // One day (today via days=1, or ?day=YYYY-MM-DD): timeline + log instead of per-day totals.
@@ -783,6 +792,13 @@ function page(body, status = 200) {
   });
 }
 
+// Hovering column N of the trend card highlights column N in every row (and its date label).
+// One rule per column; max columns = 29 days / 27 weeks / 13 months.
+const TREND_HL = Array.from({ length: 31 }, (_, i) => {
+  const n = i + 1, on = `.trend:has(.tc:nth-child(${n}):hover)`;
+  return `${on} .tc:nth-child(${n}) { background:var(--line); }\n${on} .tlbl .tc:nth-child(${n}) { color:var(--text); font-weight:600; }`;
+}).join("\n");
+
 const CSS = `
 :root { --bg:#f6f7f9; --card:#fff; --text:#1d2129; --muted:#6b7280; --line:#e5e7eb; --accent:#4c78a8; }
 @media (prefers-color-scheme: dark) {
@@ -802,19 +818,26 @@ a { color:var(--accent); }
 /* Period text is longest: wrap instead of ellipsis on narrow screens. */
 .kpi b.sm { white-space:normal; }
 .two { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr)); gap:16px; }
-/* >~30 days: columns keep min width and the chart scrolls. rtl container = starts scrolled to latest day (no JS). */
-.dayscroll { overflow-x:auto; direction:rtl; padding-bottom:4px; }
-.days { direction:ltr; display:flex; align-items:flex-end; gap:4px; height:200px; min-width:100%; width:max-content; }
-.col { flex:1 0 30px; height:100%; display:flex; flex-direction:column; justify-content:flex-end; align-items:center; }
-/* plot = space left after labels; padding-top reserves room for colval above a 100% bar. */
-.plot { flex:1; min-height:0; width:100%; padding-top:16px; display:flex; flex-direction:column; justify-content:flex-end; align-items:center; }
-.bar { flex:none; width:100%; max-width:36px; border-radius:4px 4px 0 0; min-height:1px; overflow:hidden;
-  display:flex; flex-direction:column-reverse; }
-.seg { display:block; width:100%; flex:none; transition:opacity .12s, filter .12s; }
-.bar:hover .seg { opacity:.45; }
-.bar .seg:hover { opacity:1; filter:brightness(1.35) saturate(1.2); box-shadow:inset 0 0 0 1px rgba(255,255,255,.7); }
-.colval, .collbl { font-size:11px; color:var(--muted); text-align:center; }
-.collbl { margin-top:4px; line-height:1.2; }
+/* Per-tag rows. Narrow screens: min-width on .trend makes it scroll; rtl = starts at the latest column (no JS). */
+.tscroll { overflow-x:auto; direction:rtl; padding-bottom:4px; }
+.trend { direction:ltr; }
+.trow { display:grid; grid-template-columns:120px minmax(0,1fr) 64px 86px; gap:8px; align-items:center; margin:3px 0; }
+/* Name pinned left, total + change pinned right while the bars scroll; shadow covers the grid gap. */
+.trow > :not(.tcols) { align-self:stretch; display:flex; align-items:center; }
+.trow > :nth-child(3), .trow > :nth-child(4) { justify-content:flex-end; }
+.trow > :first-child { position:sticky; left:0; z-index:1; background:var(--card); box-shadow:8px 0 0 var(--card); }
+.trow > :nth-child(3) { position:sticky; right:94px; z-index:1; background:var(--card); box-shadow:-8px 0 0 var(--card); text-align:right; }
+.trow > :nth-child(4) { position:sticky; right:0; z-index:1; background:var(--card); box-shadow:-8px 0 0 var(--card); }
+.tcols { display:flex; gap:3px; height:32px; border-bottom:1px solid var(--line); }
+.tc { flex:1 1 0; min-width:0; display:flex; flex-direction:column; justify-content:flex-end; align-items:center;
+  border-radius:3px 3px 0 0; color:inherit; text-decoration:none; }
+.tb { display:block; width:100%; max-width:24px; border-radius:2px 2px 0 0; }
+.ttot { border-top:1px solid var(--line); padding-top:4px; margin-top:6px; font-weight:600; }
+.ttot .tcols, .tlbl .tcols { height:auto; border:0; }
+.ttot .tc { font-size:11px; font-weight:normal; color:var(--muted); font-variant-numeric:tabular-nums; }
+.tlbl .tc { font-size:11px; color:var(--muted); line-height:1.2; text-align:center; padding-top:2px; }
+.tlbl a.tc:focus-visible { outline:2px solid var(--accent); }
+${TREND_HL}
 .hrow { display:grid; grid-template-columns:minmax(0,180px) 1fr auto; gap:8px; align-items:center; margin:6px 0; }
 .lbl { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .track { background:var(--line); border-radius:4px; height:12px; overflow:hidden; }
@@ -829,8 +852,6 @@ a { color:var(--accent); }
 .proj > summary .lbl::before { content:"▸ "; color:var(--muted); }
 .proj[open] > summary .lbl::before { content:"▾ "; }
 .tagnav { font-size:13px; }
-.cmp .hrow { grid-template-columns:minmax(0,180px) 1fr auto 86px; }
-.cmptot { border-top:1px solid var(--line); padding-top:6px; font-weight:600; }
 .pct { color:var(--muted); text-align:right; }
 .sub { margin:2px 0 10px 16px; padding-left:10px; border-left:2px solid var(--line); font-size:13px; }
 .tablewrap { overflow-x:auto; }
@@ -839,9 +860,6 @@ td { padding:6px 8px; border-top:1px solid var(--line); vertical-align:top; }
 .num { text-align:right; }
 .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; }
 /* Day view */
-a.col { color:inherit; text-decoration:none; border-radius:4px; }
-a.col:hover .collbl, a.col:focus-visible .collbl { color:var(--accent); font-weight:600; }
-a.col:focus-visible { outline:2px solid var(--accent); }
 .daynav { display:flex; justify-content:space-between; align-items:center; gap:8px; }
 .daynav b { font-size:16px; text-align:center; }
 .kpi small { display:block; margin-top:2px; font-size:12px; }
