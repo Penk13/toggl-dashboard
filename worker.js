@@ -595,6 +595,7 @@ function deltaHtml(now, before) {
   return `<span class="pct ${d > 0 ? "up" : "down"}" title="was ${fmtH(before)}">${d > 0 ? "▲" : "▼"} ${fmtH(Math.abs(d))}</span>`;
 }
 
+const DOT_COLS = 20; // up to this many columns: dot per point, every date labelled
 const TREND_ROWS = 8; // series beyond this fold into one "other" row
 const OTHER_KEY = "\u0000other"; // can't collide with a real tag/project name
 
@@ -602,7 +603,8 @@ const OTHER_KEY = "\u0000other"; // can't collide with a real tag/project name
 // so small tags still show their pattern; dashed line = that row's average per column.
 // Right side: period total, average per day/week/month, change vs the same-length period before.
 // Multi-tag entries split evenly, same as the breakdown, so rows add up to the total.
-// Columns: per day up to 29d, per week (Mon start) for 30–179d, per month for 180d+;
+// Columns: per day up to 59d, per week (Mon start) for 60–179d, per month for 180d+;
+// each row is a line chart;
 // edge buckets are clipped to the range and their title shows the real span.
 // Hovering a column highlights it across rows (CSS :has, see TREND_HL).
 function trendCard(rows, prev, startLocal, days, total, f) {
@@ -620,7 +622,7 @@ function trendCard(rows, prev, startLocal, days, total, f) {
   if (keep.size < order.length) series.push(OTHER_KEY);
 
   const end = startLocal + (days - 1) * DAY_MS; // = today
-  const unit = days >= 180 ? "month" : days >= 30 ? "week" : "day";
+  const unit = days >= 180 ? "month" : days >= 60 ? "week" : "day";
   const bucketOf = (d) => {
     if (unit === "day") return d;
     const x = new Date(d);
@@ -651,23 +653,35 @@ function trendCard(rows, prev, startLocal, days, total, f) {
   const cell = (i, inner, title, focus = false) => unit === "day"
     ? `<a class="tc" ${focus ? "" : 'tabindex="-1" '}href="?${tq(dayQuery(cols[i].first, end), f)}" title="${title}">${inner}</a>`
     : `<span class="tc" title="${title}">${inner}</span>`;
-  const rowsHtml = series.map((s) => {
+  const dense = cols.length > DOT_COLS;
+  // One row's line (inline SVG, stretched to the row), scaled to its own peak with 8% headroom.
+  // Up to DOT_COLS columns each point also gets a dot (HTML, since the stretched SVG would squash circles).
+  // Cells come first: the line SVG and avg line follow, so TREND_HL's nth-child counts only cells.
+  const plot = (v, color, label) => {
+    const top = Math.max(...v, 0.01), y = (h) => h / top * 92;
+    const avg = avgOf(v.reduce((a, b) => a + b, 0));
+    const cells = v.map((h, i) => cell(i,
+      dense ? "" : `<span class="tdot" style="bottom:${y(h).toFixed(1)}%;background:${color}"></span>`,
+      `${colName(cols[i])} · ${esc(label)}: ${fmtH(h)}`)).join("");
+    const pts = v.map((h, i) => `${i + 0.5},${(100 - y(h)).toFixed(1)}`).join(" ");
+    const svg = `<svg class="tline" viewBox="0 0 ${v.length} 100" preserveAspectRatio="none" aria-hidden="true">` +
+      `<polygon points="0.5,100 ${pts} ${v.length - 0.5},100" style="fill:${color};opacity:.15"/>` +
+      `<polyline points="${pts}" vector-effect="non-scaling-stroke" style="fill:none;stroke:${color};stroke-width:2;stroke-linejoin:round"/></svg>`;
+    const avgLine = avg > 0 ? `<span class="tavg" style="bottom:${y(avg).toFixed(1)}%" title="avg ${fmtH(avg)}/${uShort}"></span>` : "";
+    return cells + svg + avgLine;
+  };
+  // Alternate row shading (.alt) so each tag reads as its own band.
+  const rowsHtml = series.map((s, n) => {
     const label = s === OTHER_KEY ? `Other (${order.length - keep.size})` : s;
     const color = s === OTHER_KEY ? DEFAULT_COLOR : colors.get(s) || DEFAULT_COLOR;
-    const v = grid.get(s), top = Math.max(...v, 0.01), sum = sumOf(curT, s), avg = avgOf(sum);
-    const bars = v.map((h, i) => cell(i,
-      h > 0 ? `<span class="tb" style="height:${Math.max(h / top * 100, 4).toFixed(1)}%;background:${color}"></span>` : "",
-      `${colName(cols[i])} · ${esc(label)}: ${fmtH(h)}`)).join("");
-    // Avg line goes after the cells so the TREND_HL nth-child rules still count only cells.
-    const line = avg > 0 ? `<span class="tavg" style="bottom:${(avg / top * 100).toFixed(1)}%" title="avg ${fmtH(avg)}/${uShort}"></span>` : "";
-    return `<div class="trow"><span class="lbl" title="${esc(label)}"><span class="dot" style="background:${color}"></span>${esc(label)}</span>` +
-      `<span class="tcols">${bars}${line}</span><span class="val">${fmtH(sum)}</span><span class="val muted">${fmtH(avg)}</span>` +
+    const sum = sumOf(curT, s);
+    return `<div class="trow${n % 2 ? " alt" : ""}"><span class="lbl" title="${esc(label)}"><span class="dot" style="background:${color}"></span>${esc(label)}</span>` +
+      `<span class="tcols">${plot(grid.get(s), color, label)}</span><span class="val">${fmtH(sum)}</span><span class="val muted">${fmtH(avgOf(sum))}</span>` +
       `${deltaHtml(sum, sumOf(oldT, s))}</div>`;
   }).join("");
   const prevTotal = [...oldT.values()].reduce((a, b) => a + b, 0);
-  const totRow = `<div class="trow ttot"><span class="lbl">Total</span><span class="tcols">` +
-    colTot.map((h, i) => cell(i, h ? h.toFixed(h >= 100 ? 0 : 1) : "", `${colName(cols[i])}: ${fmtH(h)}`)).join("") +
-    `</span><span class="val">${fmtH(total)}</span><span class="val">${fmtH(avgOf(total))}</span>${deltaHtml(total, prevTotal)}</div>`;
+  const totRow = `<div class="trow ttot"><span class="lbl">Total</span><span class="tcols">${plot(colTot, "var(--accent)", "Total")}</span>` +
+    `<span class="val">${fmtH(total)}</span><span class="val">${fmtH(avgOf(total))}</span>${deltaHtml(total, prevTotal)}</div>`;
   const head = `<div class="trow thead"><span></span><span></span><span>Total</span><span>Avg/${uShort}</span>` +
     `<span title="Change vs ${fmtRange(prev.start, prev.start + (days - 1) * DAY_MS)}">vs prev ${days}d</span></div>`;
   const lblRow = `<div class="trow tlbl"><span></span><span class="tcols">` + cols.map((c, i) => {
@@ -675,7 +689,9 @@ function trendCard(rows, prev, startLocal, days, total, f) {
     const t = unit === "day" ? `${pad(x.getUTCDate())}<br>${fmtDow(c.first)}`
       : unit === "week" ? `${pad(x.getUTCDate())}<br>${MON[x.getUTCMonth()]}`
       : `${MON[x.getUTCMonth()]}<br>${String(x.getUTCFullYear()).slice(2)}`;
-    return cell(i, t, unit === "day" ? `${colName(c)} · click for day view` : colName(c), true);
+    // Line mode: narrow columns, so label every other one (counted back from today, so today has one).
+    const show = !dense || (cols.length - 1 - i) % 2 === 0;
+    return cell(i, show ? t : "", unit === "day" ? `${colName(c)} · click for day view` : colName(c), true);
   }).join("") + `</span><span></span><span></span><span></span></div>`;
 
   const prevEnd = prev.start + (days - 1) * DAY_MS;
@@ -685,7 +701,7 @@ function trendCard(rows, prev, startLocal, days, total, f) {
   const hint = `each row on its own scale · dashed = average · vs previous ${fmtRange(prev.start, prevEnd)}` +
     (unit === "day" ? " · click a day for details" : "");
   const body = series.length
-    ? `<div class="tscroll"><div class="trend" style="min-width:${380 + cols.length * 26}px">${head}${rowsHtml}${totRow}${lblRow}</div></div>`
+    ? `<div class="tscroll"><div class="trend" style="min-width:${380 + cols.length * (dense ? 16 : 26)}px">${head}${rowsHtml}${totRow}${lblRow}</div></div>`
     : '<p class="muted">No data.</p>';
   return `<section class="card"><h2>Hours per ${unit} <span class="muted hint">${hint}</span></h2>${partial}${body}</section>`;
 }
@@ -805,13 +821,13 @@ function page(body, status = 200) {
 // One rule per column; max columns = 29 days / 27 weeks / 13 months.
 const TREND_HL = Array.from({ length: 31 }, (_, i) => {
   const n = i + 1, on = `.trend:has(.tc:nth-child(${n}):hover)`;
-  return `${on} .tc:nth-child(${n}) { background:var(--line); }\n${on} .tlbl .tc:nth-child(${n}) { color:var(--text); font-weight:600; }`;
+  return `${on} .tc:nth-child(${n}) { background:rgba(128,128,128,.16); }\n${on} .tlbl .tc:nth-child(${n}) { color:var(--text); font-weight:600; }`;
 }).join("\n");
 
 const CSS = `
-:root { --bg:#f6f7f9; --card:#fff; --text:#1d2129; --muted:#6b7280; --line:#e5e7eb; --accent:#4c78a8; }
+:root { --bg:#f6f7f9; --card:#fff; --text:#1d2129; --muted:#6b7280; --line:#e5e7eb; --accent:#4c78a8; --stripe:#f3f4f6; }
 @media (prefers-color-scheme: dark) {
-  :root { --bg:#111418; --card:#1b1f25; --text:#e6e8eb; --muted:#9aa1ab; --line:#2c323a; --accent:#7aa6d6; }
+  :root { --bg:#111418; --card:#1b1f25; --text:#e6e8eb; --muted:#9aa1ab; --line:#2c323a; --accent:#7aa6d6; --stripe:#22272e; }
 }
 * { box-sizing:border-box; }
 body { margin:0; padding:24px 16px; background:var(--bg); color:var(--text);
@@ -830,23 +846,28 @@ a { color:var(--accent); }
 /* Per-tag rows. Narrow screens: min-width on .trend makes it scroll; rtl = starts at the latest column (no JS). */
 .tscroll { overflow-x:auto; direction:rtl; padding-bottom:4px; }
 .trend { direction:ltr; }
-.trow { display:grid; grid-template-columns:130px minmax(0,1fr) 64px 64px 86px; gap:8px; align-items:center; margin:6px 0; }
+.trow { display:grid; grid-template-columns:130px minmax(0,1fr) 64px 64px 86px; gap:8px; align-items:center; padding:8px 0;
+  --rowbg:var(--card); background:var(--rowbg); border-radius:6px; }
+.trow.alt { --rowbg:var(--stripe); }
 /* Name pinned left, total + change pinned right while the bars scroll; shadow covers the grid gap. */
 .trow > :not(.tcols) { align-self:stretch; display:flex; align-items:center; }
 .trow > :nth-child(n+3) { justify-content:flex-end; }
-.trow > :first-child { position:sticky; left:0; z-index:1; background:var(--card); box-shadow:8px 0 0 var(--card); }
-.trow > :nth-child(n+3) { position:sticky; z-index:1; background:var(--card); box-shadow:-8px 0 0 var(--card); }
+.trow > :first-child { position:sticky; left:0; z-index:2; padding-left:8px; background:var(--rowbg); box-shadow:8px 0 0 var(--rowbg); border-radius:6px 0 0 6px; }
+.trow > :nth-child(n+3) { position:sticky; z-index:2; background:var(--rowbg); box-shadow:-8px 0 0 var(--rowbg); }
+.trow > :nth-child(5) { padding-right:8px; border-radius:0 6px 6px 0; }
 .trow > :nth-child(3) { right:166px; } .trow > :nth-child(4) { right:94px; } .trow > :nth-child(5) { right:0; }
-.tcols { position:relative; display:flex; gap:3px; height:56px; border-bottom:1px solid var(--line); }
+/* No gap: line points sit at exact column centres. Clipped so strokes never peek past the pinned cells. */
+.tcols { position:relative; display:flex; height:56px; border-bottom:1px solid var(--line); overflow:hidden; }
+.tline { position:absolute; inset:0; width:100%; height:100%; overflow:visible; pointer-events:none; }
 .tavg { position:absolute; left:0; right:0; border-top:1px dashed var(--muted); pointer-events:none; opacity:.8; }
 .thead { margin:0 0 -2px; font-size:11px; color:var(--muted); }
 .thead .tcols, .thead > :nth-child(2) { height:auto; border:0; }
-.tc { flex:1 1 0; min-width:0; display:flex; flex-direction:column; justify-content:flex-end; align-items:center;
+.tc { position:relative; z-index:1; flex:1 1 0; min-width:0; display:flex; flex-direction:column; justify-content:flex-end; align-items:center;
   border-radius:3px 3px 0 0; color:inherit; text-decoration:none; }
-.tb { display:block; width:100%; max-width:32px; border-radius:2px 2px 0 0; }
-.ttot { border-top:1px solid var(--line); padding-top:4px; margin-top:6px; font-weight:600; }
-.ttot .tcols, .tlbl .tcols { height:auto; border:0; }
-.ttot .tc { font-size:11px; font-weight:normal; color:var(--muted); font-variant-numeric:tabular-nums; }
+.tdot { position:absolute; left:50%; width:7px; height:7px; margin:0 0 -3.5px -3.5px; border-radius:50%;
+  box-shadow:0 0 0 1.5px var(--rowbg); pointer-events:none; }
+.ttot { border-top:2px solid var(--line); border-radius:0 0 6px 6px; margin-top:6px; font-weight:600; }
+.tlbl .tcols { height:auto; border:0; }
 .tlbl .tc { font-size:11px; color:var(--muted); line-height:1.2; text-align:center; padding-top:2px; }
 .tlbl a.tc:focus-visible { outline:2px solid var(--accent); }
 ${TREND_HL}

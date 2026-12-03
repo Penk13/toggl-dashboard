@@ -8,8 +8,9 @@ Personal Toggl Track dashboard running as a Cloudflare Worker behind Cloudflare 
 - Range views (`?days=7|14|30|90|180|365`, max 366) and day view (`?day=YYYY-MM-DD`)
 - Time by tag → project → task, list or donut chart
 - Tag filter (`?tag=Name`)
-- Hours chart: one bar row per tag (per project when filtered), shared scale, per day/week/month
-  by range, with total and change vs the previous period; hover highlights a column across rows
+- Hours chart: one line row per tag (per project when filtered) plus a total row, each on its
+  own scale with a dashed average line; per day up to 59d, per week to 179d, per month after. Right side: total, average, change vs previous period.
+  Hover highlights a column across rows; click a day for its day view
 - Cached Toggl data (10 min fresh, `?refresh=1` to force); `?sample=1` for fake data
 - Archive: Toggl's API only serves the last ~3 months, so a daily cron (03:00 Jakarta)
   copies that window into the `ARCHIVE_KV` namespace (one key per month, no expiry).
