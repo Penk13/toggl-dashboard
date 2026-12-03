@@ -814,10 +814,22 @@ function dayCompareCard(all, dayStart, isToday, f, dataFrom) {
     .slice(0, COMPARE_ROWS);
   const colors = new Map((f.tag ? groupProjects : groupTags)([...dayRows, ...before(7)]).map((x) => [x.label, x.color]));
 
+  // Coloured cell: big % difference, the period's hours below. Green = more, red = less,
+  // grey within ±10%; colour strength grows with the difference (capped at ±150%).
   const cellsOf = (now, k) => bases.map((b) => {
     const v = val(b, k);
-    return v === null ? `<span class="dcell"><span class="muted">–</span></span>`
-      : `<span class="dcell"><span class="val">${fmtH(v)}</span>${deltaHtml(now, v)}</span>`;
+    if (v === null) return `<span class="hc" title="no data"><b class="muted">–</b><small>&nbsp;</small></span>`;
+    const d = now - v, tip = `${b.label} ${fmtH(v)} · ${d >= 0 ? "+" : "−"}${fmtH(Math.abs(d))}`;
+    let txt, bg;
+    if (v < 1 / 60) { // nothing in that period: % undefined
+      txt = now < 1 / 60 ? "–" : "new";
+      bg = now < 1 / 60 ? "var(--hc-same)" : "rgba(22,163,74,.35)";
+    } else {
+      const p = Math.round(d / v * 100), a = (0.12 + Math.min(Math.abs(p), 150) / 150 * 0.5).toFixed(2);
+      txt = `${p > 0 ? "+" : ""}${p}%`;
+      bg = Math.abs(p) < 10 ? "var(--hc-same)" : p > 0 ? `rgba(22,163,74,${a})` : `rgba(220,38,38,${a})`;
+    }
+    return `<span class="hc" style="background:${bg}" title="${tip}"><b>${txt}</b><small>${fmtH(v)}</small></span>`;
   }).join("");
   const row = (label, color, now, k, cls = "") => `<div class="drow${cls}"><span class="lbl" title="${esc(label)}">` +
     `${color ? `<span class="dot" style="background:${color}"></span>` : ""}${esc(label)}</span>` +
@@ -828,7 +840,7 @@ function dayCompareCard(all, dayStart, isToday, f, dataFrom) {
     row("Total", null, curTotal, TOTAL_KEY, " dsum");
   const partial = dataFrom !== null && dataFrom > dayStart - 365 * DAY_MS
     ? `<p class="warn hint" style="margin:0 0 8px">Data only goes back to ${fmtDate(dataFrom)}; averages use the days available.</p>` : "";
-  const hint = `▲▼ = ${isToday ? "today so far" : "this day"} minus each · hover a heading for its dates`;
+  const hint = `% = ${isToday ? "today so far" : "this day"} vs each · green more, red less, grey ±10% · hover for details`;
   return `<div class="card"><h2>Compare <span class="muted hint">${hint}</span></h2>${partial}` +
     `<div class="tablewrap">${keys.length || curTotal ? head + body : '<p class="muted">No data.</p>'}</div></div>`;
 }
@@ -865,9 +877,9 @@ const TREND_HL = Array.from({ length: 31 }, (_, i) => {
 }).join("\n");
 
 const CSS = `
-:root { --bg:#f6f7f9; --card:#fff; --text:#1d2129; --muted:#6b7280; --line:#e5e7eb; --accent:#4c78a8; --stripe:#f3f4f6; }
+:root { --bg:#f6f7f9; --card:#fff; --text:#1d2129; --muted:#6b7280; --line:#e5e7eb; --accent:#4c78a8; --stripe:#f3f4f6; --hc-same:rgba(128,128,128,.12); }
 @media (prefers-color-scheme: dark) {
-  :root { --bg:#111418; --card:#1b1f25; --text:#e6e8eb; --muted:#9aa1ab; --line:#2c323a; --accent:#7aa6d6; --stripe:#22272e; }
+  :root { --bg:#111418; --card:#1b1f25; --text:#e6e8eb; --muted:#9aa1ab; --line:#2c323a; --accent:#7aa6d6; --stripe:#22272e; --hc-same:rgba(128,128,128,.18); }
 }
 * { box-sizing:border-box; }
 body { margin:0; padding:24px 16px; background:var(--bg); color:var(--text);
@@ -933,7 +945,11 @@ ${TREND_HL}
 .dhead { border-top:0; padding-top:0; font-size:11px; color:var(--muted); text-align:right; }
 .dhead span[title] { cursor:help; text-decoration:underline dotted; }
 .dcell { display:flex; flex-direction:column; align-items:flex-end; line-height:1.25; }
-.dcell .pct { font-size:11px; }
+.drow > :nth-child(2) { padding-right:6px; }
+.hc { display:flex; flex-direction:column; align-items:center; justify-content:center; border-radius:6px; padding:5px 0; line-height:1.25; }
+.hc b { font-size:14px; font-variant-numeric:tabular-nums; }
+.hc small { font-size:11px; color:var(--muted); font-weight:normal; font-variant-numeric:tabular-nums; }
+.dhead { text-align:center; } .dhead > :nth-child(2) { text-align:right; padding-right:6px; }
 .dsum { border-top:2px solid var(--line); font-weight:600; }
 .num { text-align:right; }
 .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; }
