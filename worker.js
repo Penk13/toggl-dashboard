@@ -53,13 +53,16 @@ export default {
     const endLocal = todayLocal + DAY_MS;
     const apiStartLocal = todayLocal - (API_DAYS - 1) * DAY_MS;
     const day = url.searchParams.has("day") ? parseDay(url.searchParams.get("day"), todayLocal) : days === 1 ? todayLocal : null;
-    // Oldest day this view needs (day view also compares with the 7 days before it).
-    const needLocal = day !== null ? day - 7 * DAY_MS : startLocal;
+    // Oldest day this view needs (day view compares with the 7 days before it,
+    // range view with the same-length period before it).
+    const prevStartLocal = startLocal - days * DAY_MS;
+    const needLocal = day !== null ? day - 7 * DAY_MS : prevStartLocal;
 
     let data;
     try {
       if (url.searchParams.get("sample") === "1") {
-        data = { ...sampleData(todayLocal - (MAX_DAYS - 1) * DAY_MS - off, endLocal - off), fetchedAt: Date.now(), cached: false };
+        // 2 × MAX_DAYS so the longest range also has a previous period to compare with.
+        data = { ...sampleData(todayLocal - (2 * MAX_DAYS - 1) * DAY_MS - off, endLocal - off), fetchedAt: Date.now(), cached: false };
       } else {
         if (!env.TOGGL_API_TOKEN) throw new HttpError(500, "TOGGL_API_TOKEN secret not set.");
         // Always API_DAYS; every range is sliced from the same cached fetch.
@@ -84,8 +87,12 @@ export default {
     const inView = day !== null ? (r) => r.start >= day && r.start < day + DAY_MS : (r) => r.start >= startLocal;
     f.tags = groupTags(all.filter(inView)).map((t) => t.label);
     const rows = allF.filter(inView);
-    return page(day !== null ? renderDay(rows, allF, day, todayLocal, off, data, quota, f)
-      : render(rows, startLocal, days, off, data, quota, f));
+    if (day !== null) return page(renderDay(rows, allF, day, todayLocal, off, data, quota, f));
+    // Previous period + how far back data actually reaches (unfiltered, so a tag with
+    // no old entries still counts as covered).
+    const prev = { start: prevStartLocal, rows: allF.filter((r) => r.start >= prevStartLocal && r.start < startLocal),
+      dataFrom: all.length ? all[0].start : null };
+    return page(render(rows, startLocal, days, off, data, quota, f, prev));
   },
 
   // Cron (wrangler.toml [triggers]): copy the API window into the archive.
@@ -581,26 +588,49 @@ function headerHtml(days, self, off, data, quota, f) {
 ${names.length ? `<nav class="muted tagnav">Tag: ${tagLinks}</nav>` : ""}</header>`;
 }
 
-function render(rows, startLocal, days, off, data, quota, f) {
-  const byDay = new Map(), byTask = new Map();
+// Hours per tag (per project when filtered to one tag) vs the same-length period before.
+// Multi-tag entries split evenly, same as the breakdown, so rows add up to the totals.
+function compareCard(rows, prev, days, total, f) {
+  const by = (rs) => {
+    const m = new Map();
+    for (const p of f.tag ? rs.map((r) => ({ ...r, tag: r.project })) : splitTags(rs)) add(m, p.tag, p.hours);
+    return m;
+  };
+  const cur = by(rows), old = by(prev.rows);
+  const colors = new Map((f.tag ? groupProjects : groupTags)([...rows, ...prev.rows]).map((x) => [x.label, x.color]));
+  const items = [...new Set([...cur.keys(), ...old.keys()])]
+    .map((label) => ({ label, hours: cur.get(label) || 0, prev: old.get(label) || 0, color: colors.get(label) }))
+    .sort((a, b) => b.hours - a.hours || b.prev - a.prev);
+  const prevTotal = [...old.values()].reduce((a, b) => a + b, 0);
+  const delta = (now, before) => {
+    const d = now - before;
+    if (Math.abs(d) < 1 / 60) return `<span class="pct">±0h 00m</span>`;
+    return `<span class="pct ${d > 0 ? "up" : "down"}" title="was ${fmtH(before)}">${d > 0 ? "▲" : "▼"} ${fmtH(Math.abs(d))}</span>`;
+  };
+  const prevEnd = prev.start + (days - 1) * DAY_MS;
+  // Data that starts inside the previous period makes it look smaller than it was.
+  const partial = prev.dataFrom !== null && prev.dataFrom >= prev.start + DAY_MS
+    ? `<p class="warn hint" style="margin:0 0 8px">Data only goes back to ${fmtDate(prev.dataFrom)}, so the previous period is incomplete.</p>` : "";
+  const top = Math.max(...items.map((x) => x.hours), 0.01);
+  const list = items.length
+    ? items.map((x) => hrow(x, top, delta(x.hours, x.prev))).join("") +
+      `<span class="hrow cmptot"><span class="lbl">Total</span><span></span><span class="val">${fmtH(total)}</span>${delta(total, prevTotal)}</span>`
+    : '<p class="muted">No data.</p>';
+  return `<div class="card cmp"><h2>Vs previous ${days}d <span class="muted hint">${fmtRange(prev.start, prevEnd)}</span></h2>${partial}${list}</div>`;
+}
+
+function render(rows, startLocal, days, off, data, quota, f, prev) {
+  const byDay = new Map();
   // Chart stacks by tag; when filtered to one tag, by project.
   for (const p of f.tag ? rows.map((r) => ({ ...r, tag: r.project })) : splitTags(rows)) {
     const d = dayKey(p.start);
     if (!byDay.has(d)) byDay.set(d, new Map());
     add(byDay.get(d), p.tag, p.hours);
   }
-  for (const r of rows) {
-    // Same description under different projects = different tasks.
-    const tk = `${r.project}\u0000${r.task}`;
-    if (!byTask.has(tk)) byTask.set(tk, { label: r.task, hours: 0, title: `${r.task} · ${r.project}`,
-      color: r.project === "(no project)" ? null : r.color });
-    byTask.get(tk).hours += r.hours;
-  }
   const projects = groupProjects(rows);
   const total = projects.reduce((a, p) => a + p.hours, 0);
   const sum = (m) => [...m.values()].reduce((a, b) => a + b, 0);
   const activeDays = [...byDay.values()].filter((m) => sum(m) > 0).length;
-  const tasks = [...byTask.values()].sort((a, b) => b.hours - a.hours).slice(0, 10);
   const stack = f.tag ? projects : groupTags(rows);
 
   const end = startLocal + (days - 1) * DAY_MS; // = today
@@ -653,7 +683,7 @@ function render(rows, startLocal, days, off, data, quota, f) {
 <section class="card"><h2>${chartTitle}</h2><div class="dayscroll"><div class="days">${dayCols}</div></div></section>
 <section class="two">
   ${breakdownCard(rows, total, f)}
-  <div class="card"><h2>Top tasks</h2>${hbars(tasks)}</div>
+  ${compareCard(rows, prev, days, total, f)}
 </section>`;
 }
 
@@ -799,6 +829,8 @@ a { color:var(--accent); }
 .proj > summary .lbl::before { content:"▸ "; color:var(--muted); }
 .proj[open] > summary .lbl::before { content:"▾ "; }
 .tagnav { font-size:13px; }
+.cmp .hrow { grid-template-columns:minmax(0,180px) 1fr auto 86px; }
+.cmptot { border-top:1px solid var(--line); padding-top:6px; font-weight:600; }
 .pct { color:var(--muted); text-align:right; }
 .sub { margin:2px 0 10px 16px; padding-left:10px; border-left:2px solid var(--line); font-size:13px; }
 .tablewrap { overflow-x:auto; }
