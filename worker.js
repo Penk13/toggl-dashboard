@@ -603,22 +603,45 @@ function render(rows, startLocal, days, off, data, quota, f) {
   const tasks = [...byTask.values()].sort((a, b) => b.hours - a.hours).slice(0, 10);
   const stack = f.tag ? projects : groupTags(rows);
 
-  const dayList = Array.from({ length: days }, (_, i) => startLocal + i * DAY_MS);
-  const dm = (d) => byDay.get(dayKey(d)) || new Map();
-  const dh = (d) => sum(dm(d));
-  const dayMax = Math.max(...dayList.map(dh), 0.01);
-  // Stacked in list order (largest overall at bottom).
   const end = startLocal + (days - 1) * DAY_MS; // = today
-  const dayCols = dayList.map((d) => {
-    const m = dm(d), h = dh(d);
+  // Columns: per day up to 29d, per week (Mon start) for 30–179d, per month for 180d+.
+  // Edge buckets are clipped to the range; their title shows the real span.
+  const unit = days >= 180 ? "month" : days >= 30 ? "week" : "day";
+  const bucketOf = (d) => {
+    if (unit === "day") return d;
+    const x = new Date(d);
+    return unit === "week" ? d - ((x.getUTCDay() + 6) % 7) * DAY_MS : Date.UTC(x.getUTCFullYear(), x.getUTCMonth(), 1);
+  };
+  const buckets = new Map(); // bucket start -> { first, last, m }
+  for (let d = startLocal; d <= end; d += DAY_MS) {
+    const k = bucketOf(d);
+    if (!buckets.has(k)) buckets.set(k, { first: d, last: d, m: new Map() });
+    const b = buckets.get(k);
+    b.last = d;
+    for (const [lbl, h] of byDay.get(dayKey(d)) || []) add(b.m, lbl, h);
+  }
+  const cols = [...buckets.values()];
+  const colMax = Math.max(...cols.map((b) => sum(b.m)), 0.01);
+  // Stacked in list order (largest overall at bottom).
+  const dayCols = cols.map(({ first, last, m }) => {
+    const h = sum(m);
+    const name = unit === "day" ? fmtShort(first) : fmtRange(first, last);
     const segs = stack.filter((p) => m.get(p.label) > 0).map((p) =>
       `<span class="seg" style="height:${(m.get(p.label) / h * 100).toFixed(2)}%;background:${p.color}" ` +
-      `title="${fmtShort(d)} · ${esc(p.label)}: ${fmtH(m.get(p.label))}"></span>`).join("");
-    return `<a class="col" href="?${tq(dayQuery(d, end), f)}" title="${fmtShort(d)}: ${fmtH(h)} · click for day view">` +
-      `<span class="plot"><span class="colval">${h ? h.toFixed(1) : "&nbsp;"}</span>` +
-      `<span class="bar" style="height:${(h / dayMax * 100).toFixed(1)}%">${segs}</span></span>` +
-      `<span class="collbl">${pad(new Date(d).getUTCDate())}<br>${fmtDow(d)}</span></a>`;
+      `title="${name} · ${esc(p.label)}: ${fmtH(m.get(p.label))}"></span>`).join("");
+    const x = new Date(first);
+    const lbl = unit === "day" ? `${pad(x.getUTCDate())}<br>${fmtDow(first)}`
+      : unit === "week" ? `${pad(x.getUTCDate())}<br>${MON[x.getUTCMonth()]}`
+      : `${MON[x.getUTCMonth()]}<br>${String(x.getUTCFullYear()).slice(2)}`;
+    const inner = `<span class="plot"><span class="colval">${h ? h.toFixed(h >= 100 ? 0 : 1) : "&nbsp;"}</span>` +
+      `<span class="bar" style="height:${(h / colMax * 100).toFixed(1)}%">${segs}</span></span>` +
+      `<span class="collbl">${lbl}</span>`;
+    return unit === "day"
+      ? `<a class="col" href="?${tq(dayQuery(first, end), f)}" title="${name}: ${fmtH(h)} · click for day view">${inner}</a>`
+      : `<span class="col" title="${name}: ${fmtH(h)}">${inner}</span>`;
   }).join("");
+  const chartTitle = unit === "day" ? `Hours per day <span class="muted hint">click a day for details</span>`
+    : `Hours per ${unit} <span class="muted hint">hover a bar for its dates</span>`;
 
   return `${headerHtml(days, `days=${days}`, off, data, quota, f)}
 <section class="kpis">
@@ -627,7 +650,7 @@ function render(rows, startLocal, days, off, data, quota, f) {
   <div class="card kpi"><span class="muted">Avg per active day</span><b>${fmtH(activeDays ? total / activeDays : 0)}</b></div>
   <div class="card kpi"><span class="muted">Entries</span><b>${rows.length}</b></div>
 </section>
-<section class="card"><h2>Hours per day <span class="muted hint">click a day for details</span></h2><div class="dayscroll"><div class="days">${dayCols}</div></div></section>
+<section class="card"><h2>${chartTitle}</h2><div class="dayscroll"><div class="days">${dayCols}</div></div></section>
 <section class="two">
   ${breakdownCard(rows, total, f)}
   <div class="card"><h2>Top tasks</h2>${hbars(tasks)}</div>
