@@ -53,10 +53,10 @@ export default {
     const endLocal = todayLocal + DAY_MS;
     const apiStartLocal = todayLocal - (API_DAYS - 1) * DAY_MS;
     const day = url.searchParams.has("day") ? parseDay(url.searchParams.get("day"), todayLocal) : days === 1 ? todayLocal : null;
-    // Oldest day this view needs (day view compares with the 7 days before it,
+    // Oldest day this view needs (day view compares with the 365 days before it,
     // range view with the same-length period before it).
     const prevStartLocal = startLocal - days * DAY_MS;
-    const needLocal = day !== null ? day - 7 * DAY_MS : prevStartLocal;
+    const needLocal = day !== null ? day - 365 * DAY_MS : prevStartLocal;
 
     let data;
     try {
@@ -87,11 +87,10 @@ export default {
     const inView = day !== null ? (r) => r.start >= day && r.start < day + DAY_MS : (r) => r.start >= startLocal;
     f.tags = groupTags(all.filter(inView)).map((t) => t.label);
     const rows = allF.filter(inView);
-    if (day !== null) return page(renderDay(rows, allF, day, todayLocal, off, data, quota, f));
-    // Previous period + how far back data actually reaches (unfiltered, so a tag with
-    // no old entries still counts as covered).
-    const prev = { start: prevStartLocal, rows: allF.filter((r) => r.start >= prevStartLocal && r.start < startLocal),
-      dataFrom: all.length ? all[0].start : null };
+    // How far back data actually reaches (unfiltered, so a tag with no old entries still counts as covered).
+    const dataFrom = all.length ? all[0].start : null;
+    if (day !== null) return page(renderDay(rows, allF, day, todayLocal, off, data, quota, f, dataFrom));
+    const prev = { start: prevStartLocal, rows: allF.filter((r) => r.start >= prevStartLocal && r.start < startLocal), dataFrom };
     return page(render(rows, startLocal, days, off, data, quota, f, prev));
   },
 
@@ -722,7 +721,7 @@ ${trendCard(rows, prev, startLocal, days, total, f)}`;
 }
 
 // One day (today via days=1, or ?day=YYYY-MM-DD): timeline + log instead of per-day totals.
-function renderDay(rows, all, dayStart, todayLocal, off, data, quota, f) {
+function renderDay(rows, all, dayStart, todayLocal, off, data, quota, f, dataFrom) {
   const isToday = dayStart === todayLocal;
   const nowLocal = Date.now() + off;
   const endOf = (r) => r.start + r.hours * 3600e3;
@@ -766,11 +765,6 @@ function renderDay(rows, all, dayStart, todayLocal, off, data, quota, f) {
   const nowMark = isToday && nowLocal >= winStart && nowLocal <= winStart + winMs
     ? `<span class="now" style="left:${pos(nowLocal)}%" title="now ${fmtTime(nowLocal)}"></span>` : "";
 
-  const log = rows.slice().reverse().map((r) =>
-    `<tr${r.running ? ' class="running"' : ""}><td class="num">${fmtTime(r.start)}–${r.running ? "now" : fmtTime(endOf(r))}</td>` +
-    `<td><span class="dot" style="background:${r.color}"></span>${esc(r.project)}</td>` +
-    `<td>${esc(r.task)}</td><td class="num">${fmtH(r.hours)}</td></tr>`).join("");
-
   const oldest = todayLocal - (MAX_DAYS - 1) * DAY_MS;
   const prevLink = dayStart > oldest ? `<a href="?${tq(dayQuery(dayStart - DAY_MS, todayLocal), f)}">‹ ${fmtShort(dayStart - DAY_MS)}</a>` : "<span></span>";
   const nextLink = isToday ? "<span></span>" : `<a href="?${tq(dayQuery(dayStart + DAY_MS, todayLocal), f)}">${fmtShort(dayStart + DAY_MS)} ›</a>`;
@@ -787,10 +781,56 @@ function renderDay(rows, all, dayStart, todayLocal, off, data, quota, f) {
 <section class="card"><h2>Timeline <span class="muted hint">gaps = untracked</span></h2>
   ${rows.length ? `<div class="tl">${blocks}${nowMark}</div><div class="ticks">${ticks}</div>` : `<p class="muted">Nothing tracked ${isToday ? "yet today" : "this day"}.</p>`}
 </section>
-<section class="two">
-  ${breakdownCard(rows, total, f)}
-  <div class="card"><h2>Entries</h2><div class="tablewrap"><table>${log || '<tr><td class="muted">No entries.</td></tr>'}</table></div></div>
-</section>`;
+${dayCompareCard(all, dayStart, isToday, f, dataFrom)}
+${breakdownCard(rows, total, f)}`;
+}
+
+const COMPARE_ROWS = 8; // tag rows in the day comparison; the rest still count in Total
+const TOTAL_KEY = "\u0000total";
+
+// This day per tag (per project when filtered) vs yesterday and vs the average active day
+// of the previous 7 / 30 / 365 days. Active day = any tracked time, so days off don't pull
+// the averages down (same rule as the Tracked KPI's 7d average).
+function dayCompareCard(all, dayStart, isToday, f, dataFrom) {
+  const keyed = (rs) => (f.tag ? rs.map((r) => ({ ...r, tag: r.project })) : splitTags(rs));
+  const sumBy = (rs) => { const m = new Map(); for (const p of keyed(rs)) add(m, p.tag, p.hours); return m; };
+  const before = (n) => all.filter((r) => r.start >= dayStart - n * DAY_MS && r.start < dayStart);
+  const dayRows = all.filter((r) => r.start >= dayStart && r.start < dayStart + DAY_MS);
+  const cur = sumBy(dayRows), curTotal = dayRows.reduce((a, r) => a + r.hours, 0);
+  const bases = [["Yesterday", 1, "the day before"], ["Week avg", 7, "previous 7 days"],
+    ["Month avg", 30, "previous 30 days"], ["Year avg", 365, "previous 365 days"]].map(([label, n, what]) => {
+    const rs = before(n);
+    const days = n === 1 ? 1 : new Set(rs.map((r) => dayKey(r.start))).size; // yesterday: no averaging
+    const tip = n === 1 ? fmtShort(dayStart - DAY_MS)
+      : `average per active day, ${what} (${fmtRange(dayStart - n * DAY_MS, dayStart - DAY_MS)}), ${days} active days`;
+    return { label, tip, m: sumBy(rs), total: rs.reduce((a, r) => a + r.hours, 0), days };
+  });
+  const val = (b, k) => (b.days ? (k === TOTAL_KEY ? b.total : b.m.get(k) || 0) / b.days : null);
+
+  // Tags of this day first, then the week's usual ones; others only count in Total.
+  const week = bases[1];
+  const keys = [...new Set([...cur.keys(), ...bases[0].m.keys(), ...week.m.keys()])]
+    .sort((a, b) => (cur.get(b) || 0) - (cur.get(a) || 0) || (week.m.get(b) || 0) - (week.m.get(a) || 0))
+    .slice(0, COMPARE_ROWS);
+  const colors = new Map((f.tag ? groupProjects : groupTags)([...dayRows, ...before(7)]).map((x) => [x.label, x.color]));
+
+  const cellsOf = (now, k) => bases.map((b) => {
+    const v = val(b, k);
+    return v === null ? `<span class="dcell"><span class="muted">–</span></span>`
+      : `<span class="dcell"><span class="val">${fmtH(v)}</span>${deltaHtml(now, v)}</span>`;
+  }).join("");
+  const row = (label, color, now, k, cls = "") => `<div class="drow${cls}"><span class="lbl" title="${esc(label)}">` +
+    `${color ? `<span class="dot" style="background:${color}"></span>` : ""}${esc(label)}</span>` +
+    `<span class="dcell"><span class="val">${fmtH(now)}</span></span>${cellsOf(now, k)}</div>`;
+  const head = `<div class="drow dhead"><span></span><span>${isToday ? "Today" : "This day"}</span>` +
+    bases.map((b) => `<span title="${esc(b.tip)}">${b.label}</span>`).join("") + `</div>`;
+  const body = keys.map((k) => row(k, colors.get(k) || DEFAULT_COLOR, cur.get(k) || 0, k)).join("") +
+    row("Total", null, curTotal, TOTAL_KEY, " dsum");
+  const partial = dataFrom !== null && dataFrom > dayStart - 365 * DAY_MS
+    ? `<p class="warn hint" style="margin:0 0 8px">Data only goes back to ${fmtDate(dataFrom)}; averages use the days available.</p>` : "";
+  const hint = `▲▼ = ${isToday ? "today so far" : "this day"} minus each · hover a heading for its dates`;
+  return `<div class="card"><h2>Compare <span class="muted hint">${hint}</span></h2>${partial}` +
+    `<div class="tablewrap">${keys.length || curTotal ? head + body : '<p class="muted">No data.</p>'}</div></div>`;
 }
 
 function errorHtml(msg, quota) {
@@ -842,7 +882,6 @@ a { color:var(--accent); }
 .kpi b { display:block; font-size:18px; margin-top:4px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 /* Period text is longest: wrap instead of ellipsis on narrow screens. */
 .kpi b.sm { white-space:normal; }
-.two { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr)); gap:16px; }
 /* Per-tag rows. Narrow screens: min-width on .trend makes it scroll; rtl = starts at the latest column (no JS). */
 .tscroll { overflow-x:auto; direction:rtl; padding-bottom:4px; }
 .trend { direction:ltr; }
@@ -888,8 +927,14 @@ ${TREND_HL}
 .pct { color:var(--muted); text-align:right; }
 .sub { margin:2px 0 10px 16px; padding-left:10px; border-left:2px solid var(--line); font-size:13px; }
 .tablewrap { overflow-x:auto; }
-table { width:100%; border-collapse:collapse; }
-td { padding:6px 8px; border-top:1px solid var(--line); vertical-align:top; }
+/* Day comparison: tag | this day | 4 baselines (value over change). */
+.drow { display:grid; grid-template-columns:minmax(110px,1fr) repeat(5,minmax(76px,130px)); gap:6px; align-items:center;
+  padding:6px 0; border-top:1px solid var(--line); min-width:480px; }
+.dhead { border-top:0; padding-top:0; font-size:11px; color:var(--muted); text-align:right; }
+.dhead span[title] { cursor:help; text-decoration:underline dotted; }
+.dcell { display:flex; flex-direction:column; align-items:flex-end; line-height:1.25; }
+.dcell .pct { font-size:11px; }
+.dsum { border-top:2px solid var(--line); font-weight:600; }
 .num { text-align:right; }
 .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; }
 /* Day view */
@@ -908,7 +953,6 @@ td { padding:6px 8px; border-top:1px solid var(--line); vertical-align:top; }
 .ticks { position:relative; height:18px; margin-top:4px; font-size:11px; color:var(--muted); }
 .tick { position:absolute; transform:translateX(-50%); font-variant-numeric:tabular-nums; }
 .tick:first-child { transform:none; } .tick:last-child { transform:translateX(-100%); }
-tr.running td { font-weight:600; }
 /* Breakdown list / chart switch */
 .vh { position:absolute; opacity:0; width:1px; height:1px; pointer-events:none; }
 .bd { position:relative; }
